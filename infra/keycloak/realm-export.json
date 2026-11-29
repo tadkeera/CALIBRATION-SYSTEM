@@ -1,0 +1,38 @@
+{
+  "realm": "calibration-lab",
+  "enabled": true,
+  "displayName": "CALIBRATION SYSTEM \u2014 National Quality Control Laboratory",
+  "roles": {
+    "realm": [
+      {
+        "name": "lab_engineer",
+        "description": "Calibration & Metrology Engineer"
+      },
+      {
+        "name": "qa_reviewer",
+        "description": "Quality Assurance Limit & Run Reviewer"
+      },
+      {
+        "name": "qa_director",
+        "description": "Quality Assurance Director (Final E-Signature)"
+      },
+      {
+        "name": "system_admin",
+        "description": "Platform Administrator"
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "calibration-web-client",
+      "enabled": true,
+      "publicClient": true,
+      "redirectUris": [
+        "*"
+      ],
+      "webOrigins": [
+        "*"
+      ]
+    }
+  ]
+}

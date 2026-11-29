@@ -1,0 +1,215 @@
+version: "3.9"
+
+networks:
+  gateway_net:
+    driver: bridge
+  app_net:
+    driver: bridge
+    internal: true
+  data_vault_net:
+    driver: bridge
+    internal: true
+
+volumes:
+  pg_data:
+  minio_worm_data:
+  redis_data:
+
+services:
+  nginx-gateway:
+    image: nginx:1.27-alpine
+    container_name: calib_sys_gateway
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - web-ui
+      - core-api
+      - keycloak-iam
+      - documenso-sign
+    networks:
+      - gateway_net
+      - app_net
+
+  postgres-db:
+    image: postgres:16-alpine
+    container_name: calib_sys_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: pg_root_admin
+      POSTGRES_PASSWORD: ${PG_ROOT_PASS}
+      POSTGRES_DB: aiq_metrology_platform
+      GAUGE_DB_PASS: ${GAUGE_DB_PASS}
+      METRO_DB_PASS: ${METRO_DB_PASS}
+      KC_DB_PASS: ${KC_DB_PASS}
+      DOC_DB_PASS: ${DOC_DB_PASS}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./infra/postgres/init-schemas.sh:/docker-entrypoint-initdb.d/01-init-schemas.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pg_root_admin -d aiq_metrology_platform"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - data_vault_net
+
+  minio-worm:
+    image: minio/minio:latest
+    container_name: calib_sys_minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_PASS}
+    volumes:
+      - minio_worm_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - data_vault_net
+
+  redis-broker:
+    image: redis:7-alpine
+    container_name: calib_sys_redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASS}
+    volumes:
+      - redis_data:/data
+    networks:
+      - app_net
+
+  keycloak-iam:
+    image: quay.io/keycloak/keycloak:26.0
+    container_name: calib_sys_keycloak
+    restart: unless-stopped
+    command: start-dev --import-realm --proxy-headers xforwarded --http-enabled=true --http-relative-path=/auth
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres-db:5432/aiq_metrology_platform
+      KC_DB_SCHEMA: keycloak_auth
+      KC_DB_USERNAME: role_keycloak
+      KC_DB_PASSWORD: ${KC_DB_PASS}
+      KEYCLOAK_ADMIN: ${KC_ADMIN}
+      KEYCLOAK_ADMIN_PASSWORD: ${KC_ADMIN_PASS}
+    volumes:
+      - ./infra/keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:ro
+    depends_on:
+      postgres-db:
+        condition: service_healthy
+    networks:
+      - app_net
+      - data_vault_net
+
+  openchrom-parser:
+    build:
+      context: ./services/openchrom-parser
+    container_name: calib_sys_openchrom
+    restart: unless-stopped
+    environment:
+      MINIO_ENDPOINT: minio-worm:9000
+      MINIO_ACCESS_KEY: ${MINIO_USER}
+      MINIO_SECRET_KEY: ${MINIO_PASS}
+    depends_on:
+      - minio-worm
+    networks:
+      - app_net
+      - data_vault_net
+
+  core-api:
+    build:
+      context: ./services/metrology-backend
+    container_name: calib_sys_api
+    restart: unless-stopped
+    environment:
+      GAUGE_DATABASE_URL: postgresql+asyncpg://role_gauge:${GAUGE_DB_PASS}@postgres-db:5432/aiq_metrology_platform
+      METRO_DATABASE_URL: postgresql+asyncpg://role_metrology:${METRO_DB_PASS}@postgres-db:5432/aiq_metrology_platform
+      REDIS_URL: redis://:${REDIS_PASS}@redis-broker:6379/0
+      MINIO_ENDPOINT: minio-worm:9000
+      MINIO_ACCESS_KEY: ${MINIO_USER}
+      MINIO_SECRET_KEY: ${MINIO_PASS}
+      MINIO_BUCKET_RAW: ${MINIO_BUCKET_RAW:-aiq-raw-evidence}
+      MINIO_BUCKET_CERTS: ${MINIO_BUCKET_CERTS:-aiq-signed-certificates}
+      KEYCLOAK_ISSUER: http://keycloak-iam:8080/auth/realms/${KC_REALM:-calibration-lab}
+      OPENCHROM_URL: http://openchrom-parser:8085
+      DOCUMENSO_URL: http://documenso-sign:3000
+      DOCUMENSO_API_KEY: ${DOCUMENSO_API_KEY}
+      AUDIT_HMAC_SECRET: ${AUDIT_HMAC_SECRET}
+    depends_on:
+      postgres-db:
+        condition: service_healthy
+      minio-worm:
+        condition: service_healthy
+      redis-broker:
+        condition: service_started
+    networks:
+      - app_net
+      - data_vault_net
+
+  metrology-worker:
+    build:
+      context: ./services/metrology-backend
+    container_name: calib_sys_worker
+    restart: unless-stopped
+    command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=4
+    environment:
+      GAUGE_DATABASE_URL: postgresql+asyncpg://role_gauge:${GAUGE_DB_PASS}@postgres-db:5432/aiq_metrology_platform
+      METRO_DATABASE_URL: postgresql+asyncpg://role_metrology:${METRO_DB_PASS}@postgres-db:5432/aiq_metrology_platform
+      REDIS_URL: redis://:${REDIS_PASS}@redis-broker:6379/0
+      MINIO_ENDPOINT: minio-worm:9000
+      MINIO_ACCESS_KEY: ${MINIO_USER}
+      MINIO_SECRET_KEY: ${MINIO_PASS}
+      MINIO_BUCKET_RAW: ${MINIO_BUCKET_RAW:-aiq-raw-evidence}
+      MINIO_BUCKET_CERTS: ${MINIO_BUCKET_CERTS:-aiq-signed-certificates}
+      OPENCHROM_URL: http://openchrom-parser:8085
+      DOCUMENSO_URL: http://documenso-sign:3000
+      DOCUMENSO_API_KEY: ${DOCUMENSO_API_KEY}
+      AUDIT_HMAC_SECRET: ${AUDIT_HMAC_SECRET}
+    depends_on:
+      - core-api
+      - redis-broker
+    networks:
+      - app_net
+      - data_vault_net
+
+  documenso-sign:
+    image: documenso/documenso:latest
+    container_name: calib_sys_documenso
+    restart: unless-stopped
+    environment:
+      NEXTAUTH_URL: http://localhost/sign
+      NEXTAUTH_SECRET: ${DOCUMENSO_SECRET}
+      NEXT_PRIVATE_DATABASE_URL: postgresql://role_documenso:${DOC_DB_PASS}@postgres-db:5432/aiq_metrology_platform?schema=documenso_sign
+      NEXT_PRIVATE_DIRECT_DATABASE_URL: postgresql://role_documenso:${DOC_DB_PASS}@postgres-db:5432/aiq_metrology_platform?schema=documenso_sign
+      NEXT_PRIVATE_UPLOAD_TRANSPORT: s3
+      NEXT_PRIVATE_UPLOAD_ENDPOINT: http://minio-worm:9000
+      NEXT_PRIVATE_UPLOAD_BUCKET: ${MINIO_BUCKET_CERTS:-aiq-signed-certificates}
+      NEXT_PRIVATE_UPLOAD_ACCESS_KEY_ID: ${MINIO_USER}
+      NEXT_PRIVATE_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_PASS}
+    depends_on:
+      postgres-db:
+        condition: service_healthy
+      minio-worm:
+        condition: service_healthy
+    networks:
+      - app_net
+      - data_vault_net
+
+  web-ui:
+    build:
+      context: ./services/web-ui
+    container_name: calib_sys_ui
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_URL: /api/v1
+      NEXT_PUBLIC_KEYCLOAK_URL: /auth
+    depends_on:
+      - core-api
+    networks:
+      - app_net
