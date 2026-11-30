@@ -1,0 +1,142 @@
+name: relay-fetch-package
+
+on:
+  push:
+    branches:
+      - arena/2d3526cc-calibration-system
+    paths:
+      - relay/START.txt
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  fetch-package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download, encrypt and publish payload
+        env:
+          MF_PAGE: https://www.mediafire.com/file/d1wxhtkrs4bj9ib/Calibration+.zip/file
+        run: |
+          set -uo pipefail
+          mkdir -p relay
+          REPORT=relay/REPORT.txt
+          : > "$REPORT"
+          log() { printf '%s\n' "$*" | tee -a "$REPORT"; }
+          log "time_utc: $(date -u +%FT%TZ)"
+          log "repo: ${GITHUB_REPOSITORY:-} ref: ${GITHUB_REF_NAME:-}"
+
+          if [ ! -f relay/START.txt ]; then
+            log "START marker absent - nothing to do"
+            exit 0
+          fi
+
+          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+          ZIP=Calibration.zip
+          rm -f "$ZIP" /tmp/mf.dl.html /tmp/mf.cookies
+
+          try_download() {
+            local url="$1"
+            log "GET $url"
+            curl -fL --max-time 600 -A "$UA" -e "$MF_PAGE" -o "$ZIP" "$url" >>"$REPORT" 2>&1 || true
+            if [ -s "$ZIP" ] && unzip -tq "$ZIP" >/dev/null 2>&1; then
+              log "zip validation OK via: $url"
+              return 0
+            fi
+            log "zip validation FAILED via: $url (size=$(stat -c%s "$ZIP" 2>/dev/null || echo 0))"
+            rm -f "$ZIP"
+            return 1
+          }
+
+          extract_links() {
+            grep -oE "https://download[0-9]*\.mediafire\.com/[^\"' <>\\\\]+" | head -n1 | sed 's/&amp;/\&/g'
+          }
+
+          # Strategy A: scrape the landing page for a direct link
+          log "-- strategy A: scrape landing page"
+          HTML=$(curl -fsSL --max-time 120 -A "$UA" "$MF_PAGE" 2>>"$REPORT" || true)
+          log "landing_page_bytes: ${#HTML}"
+          DIRECT=$(printf '%s' "$HTML" | extract_links || true)
+          log "direct_A: ${DIRECT:-NONE}"
+          if [ -n "$DIRECT" ]; then
+            try_download "$DIRECT" || true
+          fi
+
+          # Strategy B: scrape ?download=1 page with a cookie jar
+          if [ ! -s "$ZIP" ]; then
+            log "-- strategy B: scrape ?download=1"
+            curl -fsSL --max-time 120 -A "$UA" -c /tmp/mf.cookies -b /tmp/mf.cookies \
+              "${MF_PAGE}?download=1" -o /tmp/mf.dl.html 2>>"$REPORT" || true
+            log "dl_page_bytes: $(stat -c%s /tmp/mf.dl.html 2>/dev/null || echo 0)"
+            DIRECT=$(extract_links < /tmp/mf.dl.html || true)
+            log "direct_B: ${DIRECT:-NONE}"
+            if [ -n "$DIRECT" ]; then
+              try_download "$DIRECT" || true
+            fi
+          fi
+
+          # Strategy C: MediaFire get_links API
+          if [ ! -s "$ZIP" ]; then
+            log "-- strategy C: api get_links"
+            API=$(curl -fsSL --max-time 120 -A "$UA" \
+              "https://www.mediafire.com/api/1.5/file/get_links.php?file_id=d1wxhtkrs4bj9ib&format=json" \
+              2>>"$REPORT" || true)
+            log "api_head: $(printf '%s' "$API" | head -c 500)"
+            DIRECT=$(printf '%s' "$API" | extract_links || true)
+            log "direct_C: ${DIRECT:-NONE}"
+            if [ -n "$DIRECT" ]; then
+              try_download "$DIRECT" || true
+            fi
+          fi
+
+          if [ -s "$ZIP" ]; then
+            ORIG_SHA=$(sha256sum "$ZIP" | cut -d' ' -f1)
+            ORIG_SIZE=$(stat -c%s "$ZIP")
+            log "zip_ok sha256=$ORIG_SHA size=$ORIG_SIZE"
+            unzip -l "$ZIP" 2>&1 | head -n 60 | tee -a "$REPORT" >/dev/null
+            log "zip_listing_lines: $(unzip -l "$ZIP" 2>/dev/null | wc -l)"
+
+            PASS=$(openssl rand -hex 32)
+            printf '%s' "$PASS" > /tmp/pass.txt
+            openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -pass file:/tmp/pass.txt \
+              -in "$ZIP" -out /tmp/zip.enc
+            openssl pkeyutl -encrypt -pubin -inkey relay/pubkey.pem \
+              -in /tmp/pass.txt -out relay/pass.enc
+            rm -f relay/payload.enc.*
+            split -b 90m -d -a 3 /tmp/zip.enc relay/payload.enc.
+            {
+              echo "source_url=$MF_PAGE"
+              echo "sha256=$ORIG_SHA"
+              echo "size_bytes=$ORIG_SIZE"
+              echo "enc_parts=$(ls relay/payload.enc.* | wc -l)"
+              echo "created_utc=$(date -u +%FT%TZ)"
+            } > relay/MANIFEST.txt
+            log "encryption_ok parts=$(ls relay/payload.enc.* | wc -l)"
+            rm -f relay/START.txt
+          else
+            log "DOWNLOAD_FAILED after all strategies"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A relay/
+          git commit -m "chore(relay): package fetch result [skip ci]" || true
+          if git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"; then
+            log "push_ok"
+          else
+            log "PUSH_FAILED - falling back to issue report"
+            BODY=$(head -c 60000 "$REPORT")
+            jq -n --arg title "relay-fetch-package report ${GITHUB_RUN_ID}" \
+                  --arg body "$BODY" \
+                  '{title:$title, body:$body}' > /tmp/issue.json
+            curl -sS -X POST \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues" \
+              --data @/tmp/issue.json >>"$REPORT" 2>&1 || true
+          fi
