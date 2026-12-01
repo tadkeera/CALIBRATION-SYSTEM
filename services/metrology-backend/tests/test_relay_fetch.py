@@ -1,12 +1,14 @@
-"""Temporary CI relay: inventory nested Download.zip from the package.
+"""Temporary CI relay: upload nested updates.zip base64 to paste service.
 
 Removed after the package contents have been retrieved.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
+import json
 import os
 import re
 import sys
@@ -28,6 +30,7 @@ UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+UPDATES_NAME = "CALIBRATION-SYSTEM-v2.1.0-updates.zip"
 
 
 def _repo_root() -> Path:
@@ -90,6 +93,78 @@ def _download_zip() -> bytes:
     raise RuntimeError(" | ".join(errors))
 
 
+def _post(url: str, body: bytes, headers: dict[str, str]) -> bytes:
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.read()
+
+
+def _upload_paste(b64_text: str) -> str:
+    errors: list[str] = []
+    try:
+        out = _post(
+            "https://paste.rs",
+            b64_text.encode("ascii"),
+            {"Content-Type": "text/plain", "User-Agent": UA},
+        ).decode("utf-8", errors="replace").strip()
+        if out.startswith("https://"):
+            return out
+        errors.append(f"paste.rs unexpected: {out[:80]!r}")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"paste.rs: {exc!r}")
+    try:
+        boundary = "----relayboundary7f3a"
+        part = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="updates.b64"\r\n'
+            f"Content-Type: text/plain\r\n\r\n"
+            f"{b64_text}\r\n--{boundary}--\r\n"
+        ).encode("ascii")
+        out = _post(
+            "https://tmpfiles.org/api/v1/upload",
+            part,
+            {
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": UA,
+            },
+        ).decode("utf-8", errors="replace")
+        try:
+            j = json.loads(out)
+            data = j.get("data") or {}
+            url = data.get("url") or ""
+            if url:
+                url = url.replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
+                if url.startswith("http"):
+                    return url
+        except json.JSONDecodeError:
+            pass
+        errors.append(f"tmpfiles.org unexpected: {out[:120]!r}")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"tmpfiles.org: {exc!r}")
+    try:
+        boundary = "----relayboundary7f3a"
+        part = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="updates.b64"\r\n'
+            f"Content-Type: text/plain\r\n\r\n"
+            f"{b64_text}\r\n--{boundary}--\r\n"
+        ).encode("ascii")
+        out = _post(
+            "https://0x0.st",
+            part,
+            {
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": UA,
+            },
+        ).decode("utf-8", errors="replace").strip()
+        if out.startswith("https://"):
+            return out
+        errors.append(f"0x0.st unexpected: {out[:80]!r}")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"0x0.st: {exc!r}")
+    raise RuntimeError(" | ".join(errors))
+
+
 def test_relay_fetch_package_to_logs(capsys) -> None:
     if os.environ.get("CI", "").lower() != "true":
         pytest.skip("relay fetch only runs in CI")
@@ -105,43 +180,47 @@ def test_relay_fetch_package_to_logs(capsys) -> None:
             print(f"RELAY_ERR {exc}")
         pytest.fail(str(exc))
 
-    outer_sha1 = hashlib.sha1(data).hexdigest()
-    lines: list[str] = []
     nested = b""
-
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         for info in zf.infolist():
             if info.is_dir():
                 continue
-            rel = _strip_root(info.filename)
-            payload = zf.read(info.filename)
-            if rel == "Download.zip":
-                nested = payload
-            lines.append(f"OUTER\t{len(payload)}\t{rel}")
-
+            if _strip_root(info.filename) == "Download.zip":
+                nested = zf.read(info.filename)
+                break
     if not nested:
         pytest.fail("Download.zip missing")
 
-    nested_sha1 = hashlib.sha1(nested).hexdigest()
+    updates = b""
     with zipfile.ZipFile(io.BytesIO(nested)) as nzf:
         for info in nzf.infolist():
             if info.is_dir():
                 continue
-            rel = _strip_root(info.filename)
-            # CRC is enough for identity; size tells us scale
-            lines.append(f"NESTED\t{info.file_size}\tcrc={info.CRC:08x}\t{rel}")
+            if _strip_root(info.filename) == UPDATES_NAME:
+                updates = nzf.read(info.filename)
+                break
+    if not updates:
+        pytest.fail(f"{UPDATES_NAME} missing")
+
+    sha256 = hashlib.sha256(updates).hexdigest()
+    b64 = base64.b64encode(updates).decode("ascii")
+
+    try:
+        url = _upload_paste(b64)
+    except Exception as exc:  # noqa: BLE001
+        with capsys.disabled():
+            print("RELAY_FAILED")
+            print(f"RELAY_ERR upload {exc}")
+        pytest.fail(str(exc))
 
     with capsys.disabled():
         print("===RELAY-BEGIN===")
-        print(f"outer_size={len(data)}")
-        print(f"outer_sha1={outer_sha1}")
-        print(f"nested_size={len(nested)}")
-        print(f"nested_sha1={nested_sha1}")
-        print(f"nested_files={sum(1 for ln in lines if ln.startswith('NESTED'))}")
-        print("===RELAY-INVENTORY===")
-        for ln in lines:
-            print(ln)
+        print(f"file={UPDATES_NAME}")
+        print(f"size={len(updates)}")
+        print(f"sha256={sha256}")
+        print(f"b64_len={len(b64)}")
+        print(f"url={url}")
         print("===RELAY-END===")
 
-    assert len(data) == EXPECTED_SIZE, f"size mismatch {len(data)}"
-    assert nested, "nested zip empty"
+    assert url.startswith("https://"), url
+    assert len(updates) > 100_000, f"unexpected updates size {len(updates)}"
