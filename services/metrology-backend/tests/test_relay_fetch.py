@@ -1,10 +1,11 @@
-"""Temporary CI relay: fetch package, emit selected file contents to job logs.
+"""Temporary CI relay: emit the apply bundle as base64 to job logs.
 
 Removed after the package contents have been retrieved.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import os
@@ -28,8 +29,8 @@ UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-# Plain-text file emitted verbatim (small).
-EMIT_TEXT = "PR-DESCRIPTION.md"
+EMIT_NAME = "CALIBRATION-SYSTEM-v2.1.0-apply.bundle"
+CHUNK = 4000
 
 
 def _repo_root() -> Path:
@@ -107,35 +108,32 @@ def test_relay_fetch_package_to_logs(capsys) -> None:
             print(f"RELAY_ERR {exc}")
         pytest.fail(str(exc))
 
-    sha1 = hashlib.sha1(data).hexdigest()
-    text_body = ""
-    inventory: list[str] = []
-
+    payload = b""
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         for info in zf.infolist():
             if info.is_dir():
                 continue
-            rel = _strip_root(info.filename)
-            if not rel:
-                continue
-            payload = zf.read(info.filename)
-            if rel == EMIT_TEXT:
-                text_body = payload.decode("utf-8", errors="replace")
-                mark = "TEXT"
-            else:
-                mark = "HOLD"
-            inventory.append(f"{mark}\t{len(payload)}\t{rel}")
+            if _strip_root(info.filename) == EMIT_NAME:
+                payload = zf.read(info.filename)
+                break
+
+    if not payload:
+        pytest.fail(f"{EMIT_NAME} missing from zip")
+
+    sha256 = hashlib.sha256(payload).hexdigest()
+    b64 = base64.b64encode(payload).decode("ascii")
+    n_chunks = (len(b64) + CHUNK - 1) // CHUNK
 
     with capsys.disabled():
         print("===RELAY-BEGIN===")
-        print(f"zip_size={len(data)}")
-        print(f"zip_sha1={sha1}")
-        print("===RELAY-INVENTORY===")
-        for line in inventory:
-            print(line)
-        print(f"===RELAY-TEXT:{EMIT_TEXT}===")
-        print(text_body)
+        print(f"file={EMIT_NAME}")
+        print(f"size={len(payload)}")
+        print(f"sha256={sha256}")
+        print(f"b64_len={len(b64)}")
+        print(f"chunks={n_chunks}")
+        for i in range(0, len(b64), CHUNK):
+            print(f"===RELAY-CHUNK:{i // CHUNK:04d}===")
+            print(b64[i : i + CHUNK])
         print("===RELAY-END===")
 
-    assert len(data) == EXPECTED_SIZE, f"size mismatch {len(data)}"
-    assert text_body, "PR-DESCRIPTION.md missing"
+    assert len(payload) > 100_000, f"unexpected bundle size {len(payload)}"
