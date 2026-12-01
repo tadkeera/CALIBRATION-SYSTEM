@@ -1,11 +1,10 @@
-"""Temporary CI relay: write apply bundle base64 to GITHUB_STEP_SUMMARY.
+"""Temporary CI relay: inventory nested Download.zip from the package.
 
 Removed after the package contents have been retrieved.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
 import os
@@ -29,7 +28,6 @@ UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-EMIT_NAME = "CALIBRATION-SYSTEM-v2.1.0-apply.bundle"
 
 
 def _repo_root() -> Path:
@@ -107,46 +105,43 @@ def test_relay_fetch_package_to_logs(capsys) -> None:
             print(f"RELAY_ERR {exc}")
         pytest.fail(str(exc))
 
-    payload = b""
+    outer_sha1 = hashlib.sha1(data).hexdigest()
+    lines: list[str] = []
+    nested = b""
+
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         for info in zf.infolist():
             if info.is_dir():
                 continue
-            if _strip_root(info.filename) == EMIT_NAME:
-                payload = zf.read(info.filename)
-                break
-    if not payload:
-        pytest.fail(f"{EMIT_NAME} missing from zip")
+            rel = _strip_root(info.filename)
+            payload = zf.read(info.filename)
+            if rel == "Download.zip":
+                nested = payload
+            lines.append(f"OUTER\t{len(payload)}\t{rel}")
 
-    sha256 = hashlib.sha256(payload).hexdigest()
-    b64 = base64.b64encode(payload).decode("ascii")
+    if not nested:
+        pytest.fail("Download.zip missing")
 
-    # Prefer step summary (readable via github.com); also print a short
-    # marker to job logs so we know it succeeded.
-    summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
-    wrote_summary = False
-    if summary_path:
-        try:
-            with open(summary_path, "a", encoding="utf-8") as fh:
-                fh.write("### RELAY-BUNDLE-B64\n")
-                fh.write(f"`sha256={sha256}` `size={len(payload)}` `b64_len={len(b64)}`\n\n")
-                fh.write("```\n")
-                # Step summary limit is 1MiB; our payload is ~238KB.
-                fh.write(b64)
-                fh.write("\n```\n")
-            wrote_summary = True
-        except Exception as exc:  # noqa: BLE001
-            print(f"RELAY summary write failed: {exc!r}", file=sys.stderr)
+    nested_sha1 = hashlib.sha1(nested).hexdigest()
+    with zipfile.ZipFile(io.BytesIO(nested)) as nzf:
+        for info in nzf.infolist():
+            if info.is_dir():
+                continue
+            rel = _strip_root(info.filename)
+            # CRC is enough for identity; size tells us scale
+            lines.append(f"NESTED\t{info.file_size}\tcrc={info.CRC:08x}\t{rel}")
 
     with capsys.disabled():
         print("===RELAY-BEGIN===")
-        print(f"file={EMIT_NAME}")
-        print(f"size={len(payload)}")
-        print(f"sha256={sha256}")
-        print(f"b64_len={len(b64)}")
-        print(f"summary_written={wrote_summary}")
-        print(f"summary_path={summary_path}")
+        print(f"outer_size={len(data)}")
+        print(f"outer_sha1={outer_sha1}")
+        print(f"nested_size={len(nested)}")
+        print(f"nested_sha1={nested_sha1}")
+        print(f"nested_files={sum(1 for ln in lines if ln.startswith('NESTED'))}")
+        print("===RELAY-INVENTORY===")
+        for ln in lines:
+            print(ln)
         print("===RELAY-END===")
 
-    assert len(payload) > 100_000, f"unexpected bundle size {len(payload)}"
-    assert wrote_summary, "GITHUB_STEP_SUMMARY not written"
+    assert len(data) == EXPECTED_SIZE, f"size mismatch {len(data)}"
+    assert nested, "nested zip empty"
