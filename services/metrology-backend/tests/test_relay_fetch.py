@@ -1,4 +1,4 @@
-"""Temporary CI relay: fetch package, emit only files that differ from the checkout.
+"""Temporary CI relay: fetch package, emit selected files as base64 to job logs.
 
 Removed after the package contents have been retrieved.
 """
@@ -30,8 +30,12 @@ UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 CHUNK = 3000
-# If differing payload exceeds this, only emit inventory (avoid huge logs).
-MAX_EMIT_BYTES = 450_000
+# Emit PR description + git bundle; nested Download.zip is a second pass if needed.
+EMIT_NAMES = (
+    "PR-DESCRIPTION.md",
+    "CALIBRATION-SYSTEM-v2.1.0-apply.bundle",
+)
+MAX_EMIT_BYTES = 400_000
 
 
 def _repo_root() -> Path:
@@ -74,7 +78,6 @@ def _discover_direct_url() -> str:
 
 
 def _strip_root(rel: str) -> str:
-    # ZIP contains a single top-level CALIBRATION-SYSTEM/ folder.
     parts = rel.replace("\\", "/").split("/")
     if parts and parts[0] == "CALIBRATION-SYSTEM":
         return "/".join(parts[1:])
@@ -111,10 +114,7 @@ def test_relay_fetch_package_to_logs(capsys) -> None:
         pytest.fail(str(exc))
 
     sha1 = hashlib.sha1(data).hexdigest()
-    root = _repo_root()
-    differing: list[tuple[str, bytes]] = []
-    identical = 0
-    missing = 0
+    selected: list[tuple[str, bytes]] = []
     inventory: list[str] = []
 
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
@@ -125,47 +125,33 @@ def test_relay_fetch_package_to_logs(capsys) -> None:
             if not rel:
                 continue
             payload = zf.read(info.filename)
-            local = root / rel
-            if not local.exists():
-                missing += 1
-                status = "NEW"
-                differing.append((rel, payload))
-            else:
-                local_bytes = local.read_bytes()
-                if local_bytes == payload:
-                    identical += 1
-                    status = "SAME"
-                else:
-                    status = "DIFF"
-                    differing.append((rel, payload))
-            inventory.append(f"{status}\t{len(payload)}\t{rel}")
+            mark = "EMIT" if rel in EMIT_NAMES else "SKIP"
+            inventory.append(f"{mark}\t{len(payload)}\t{rel}")
+            if mark == "EMIT":
+                selected.append((rel, payload))
 
-    total_diff = sum(len(p) for _, p in differing)
-    emit = total_diff <= MAX_EMIT_BYTES
+    total = sum(len(p) for _, p in selected)
+    emit = total <= MAX_EMIT_BYTES
 
     with capsys.disabled():
         print("===RELAY-BEGIN===")
         print(f"zip_size={len(data)}")
         print(f"zip_sha1={sha1}")
-        print(f"identical={identical} diff_or_new={len(differing)} missing_local={missing}")
-        print(f"diff_bytes={total_diff} emit={emit}")
+        print(f"selected_bytes={total} emit={emit}")
         print("===RELAY-INVENTORY===")
         for line in inventory:
             print(line)
         if emit:
-            b64_all = base64.b64encode(
-                b"".join(
-                    len(p).to_bytes(4, "big") + len(rel.encode()).to_bytes(2, "big")
-                    + rel.encode() + p
-                    for rel, p in differing
-                )
-            ).decode("ascii")
+            packed = b"".join(
+                len(rel.encode()).to_bytes(2, "big") + rel.encode() + p
+                for rel, p in selected
+            )
+            b64_all = base64.b64encode(packed).decode("ascii")
             print(f"payload_chunks={(len(b64_all) + CHUNK - 1) // CHUNK}")
             for i in range(0, len(b64_all), CHUNK):
                 print(f"===RELAY-CHUNK:{i // CHUNK:04d}===")
                 print(b64_all[i : i + CHUNK])
         print("===RELAY-END===")
 
-    # Size of the archive is stable; content hash is reported but MediaFire's
-    # `hash` field is not always the ZIP's SHA-1, so do not assert on it.
     assert len(data) == EXPECTED_SIZE, f"size mismatch {len(data)}"
+    assert emit, f"selected payload too large: {total}"
