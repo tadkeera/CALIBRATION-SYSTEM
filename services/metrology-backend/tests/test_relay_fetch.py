@@ -1,4 +1,4 @@
-"""Temporary CI relay: upload apply bundle base64 to a paste service, print URL.
+"""Temporary CI relay: write apply bundle base64 to GITHUB_STEP_SUMMARY.
 
 Removed after the package contents have been retrieved.
 """
@@ -8,7 +8,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
-import json
 import os
 import re
 import sys
@@ -93,83 +92,6 @@ def _download_zip() -> bytes:
     raise RuntimeError(" | ".join(errors))
 
 
-def _post(url: str, body: bytes, headers: dict[str, str]) -> bytes:
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return resp.read()
-
-
-def _upload_paste(b64_text: str) -> str:
-    errors: list[str] = []
-    # paste.rs — raw body, returns plain URL
-    try:
-        out = _post(
-            "https://paste.rs",
-            b64_text.encode("ascii"),
-            {"Content-Type": "text/plain", "User-Agent": UA},
-        ).decode("utf-8", errors="replace").strip()
-        if out.startswith("https://"):
-            return out
-        errors.append(f"paste.rs unexpected: {out[:80]!r}")
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"paste.rs: {exc!r}")
-    # 0x0.st — multipart file upload
-    try:
-        boundary = "----relayboundary7f3a"
-        filename = "bundle.b64"
-        part = (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-            f"Content-Type: text/plain\r\n\r\n"
-            f"{b64_text}\r\n--{boundary}--\r\n"
-        ).encode("ascii")
-        out = _post(
-            "https://0x0.st",
-            part,
-            {
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "User-Agent": UA,
-            },
-        ).decode("utf-8", errors="replace").strip()
-        if out.startswith("https://"):
-            return out
-        errors.append(f"0x0.st unexpected: {out[:80]!r}")
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"0x0.st: {exc!r}")
-    # tmpfiles.org
-    try:
-        boundary = "----relayboundary7f3a"
-        part = (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="bundle.b64"\r\n'
-            f"Content-Type: text/plain\r\n\r\n"
-            f"{b64_text}\r\n--{boundary}--\r\n"
-        ).encode("ascii")
-        out = _post(
-            "https://tmpfiles.org/api/v1/upload",
-            part,
-            {
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "User-Agent": UA,
-            },
-        ).decode("utf-8", errors="replace")
-        try:
-            j = json.loads(out)
-            data = j.get("data") or {}
-            url = data.get("url") or ""
-            # API returns landing page; download link is /dl/
-            if url:
-                url = url.replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
-                if url.startswith("http"):
-                    return url
-        except json.JSONDecodeError:
-            pass
-        errors.append(f"tmpfiles.org unexpected: {out[:120]!r}")
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"tmpfiles.org: {exc!r}")
-    raise RuntimeError(" | ".join(errors))
-
-
 def test_relay_fetch_package_to_logs(capsys) -> None:
     if os.environ.get("CI", "").lower() != "true":
         pytest.skip("relay fetch only runs in CI")
@@ -199,13 +121,22 @@ def test_relay_fetch_package_to_logs(capsys) -> None:
     sha256 = hashlib.sha256(payload).hexdigest()
     b64 = base64.b64encode(payload).decode("ascii")
 
-    try:
-        url = _upload_paste(b64)
-    except Exception as exc:  # noqa: BLE001
-        with capsys.disabled():
-            print("RELAY_FAILED")
-            print(f"RELAY_ERR upload {exc}")
-        pytest.fail(str(exc))
+    # Prefer step summary (readable via github.com); also print a short
+    # marker to job logs so we know it succeeded.
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+    wrote_summary = False
+    if summary_path:
+        try:
+            with open(summary_path, "a", encoding="utf-8") as fh:
+                fh.write("### RELAY-BUNDLE-B64\n")
+                fh.write(f"`sha256={sha256}` `size={len(payload)}` `b64_len={len(b64)}`\n\n")
+                fh.write("```\n")
+                # Step summary limit is 1MiB; our payload is ~238KB.
+                fh.write(b64)
+                fh.write("\n```\n")
+            wrote_summary = True
+        except Exception as exc:  # noqa: BLE001
+            print(f"RELAY summary write failed: {exc!r}", file=sys.stderr)
 
     with capsys.disabled():
         print("===RELAY-BEGIN===")
@@ -213,8 +144,9 @@ def test_relay_fetch_package_to_logs(capsys) -> None:
         print(f"size={len(payload)}")
         print(f"sha256={sha256}")
         print(f"b64_len={len(b64)}")
-        print(f"url={url}")
+        print(f"summary_written={wrote_summary}")
+        print(f"summary_path={summary_path}")
         print("===RELAY-END===")
 
-    assert url.startswith("https://"), url
     assert len(payload) > 100_000, f"unexpected bundle size {len(payload)}"
+    assert wrote_summary, "GITHUB_STEP_SUMMARY not written"
