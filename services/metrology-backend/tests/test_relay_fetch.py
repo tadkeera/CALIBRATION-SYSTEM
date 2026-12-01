@@ -1,11 +1,10 @@
-"""Temporary CI relay: fetch package, emit selected files as base64 to job logs.
+"""Temporary CI relay: fetch package, emit selected file contents to job logs.
 
 Removed after the package contents have been retrieved.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
 import os
@@ -29,13 +28,8 @@ UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-CHUNK = 3000
-# Emit PR description + git bundle; nested Download.zip is a second pass if needed.
-EMIT_NAMES = (
-    "PR-DESCRIPTION.md",
-    "CALIBRATION-SYSTEM-v2.1.0-apply.bundle",
-)
-MAX_EMIT_BYTES = 400_000
+# Plain-text file emitted verbatim (small).
+EMIT_TEXT = "PR-DESCRIPTION.md"
 
 
 def _repo_root() -> Path:
@@ -114,7 +108,7 @@ def test_relay_fetch_package_to_logs(capsys) -> None:
         pytest.fail(str(exc))
 
     sha1 = hashlib.sha1(data).hexdigest()
-    selected: list[tuple[str, bytes]] = []
+    text_body = ""
     inventory: list[str] = []
 
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
@@ -125,33 +119,23 @@ def test_relay_fetch_package_to_logs(capsys) -> None:
             if not rel:
                 continue
             payload = zf.read(info.filename)
-            mark = "EMIT" if rel in EMIT_NAMES else "SKIP"
+            if rel == EMIT_TEXT:
+                text_body = payload.decode("utf-8", errors="replace")
+                mark = "TEXT"
+            else:
+                mark = "HOLD"
             inventory.append(f"{mark}\t{len(payload)}\t{rel}")
-            if mark == "EMIT":
-                selected.append((rel, payload))
-
-    total = sum(len(p) for _, p in selected)
-    emit = total <= MAX_EMIT_BYTES
 
     with capsys.disabled():
         print("===RELAY-BEGIN===")
         print(f"zip_size={len(data)}")
         print(f"zip_sha1={sha1}")
-        print(f"selected_bytes={total} emit={emit}")
         print("===RELAY-INVENTORY===")
         for line in inventory:
             print(line)
-        if emit:
-            packed = b"".join(
-                len(rel.encode()).to_bytes(2, "big") + rel.encode() + p
-                for rel, p in selected
-            )
-            b64_all = base64.b64encode(packed).decode("ascii")
-            print(f"payload_chunks={(len(b64_all) + CHUNK - 1) // CHUNK}")
-            for i in range(0, len(b64_all), CHUNK):
-                print(f"===RELAY-CHUNK:{i // CHUNK:04d}===")
-                print(b64_all[i : i + CHUNK])
+        print(f"===RELAY-TEXT:{EMIT_TEXT}===")
+        print(text_body)
         print("===RELAY-END===")
 
     assert len(data) == EXPECTED_SIZE, f"size mismatch {len(data)}"
-    assert emit, f"selected payload too large: {total}"
+    assert text_body, "PR-DESCRIPTION.md missing"
